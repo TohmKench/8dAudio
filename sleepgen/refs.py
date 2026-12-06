@@ -44,10 +44,72 @@ def api_key(explicit=None, env_file=".env"):
     return None
 
 
-def _get(url, opener=None):
-    req = urllib.request.Request(url, headers={"User-Agent": AGENT})
-    with (opener or urllib.request.urlopen)(req, timeout=60) as r:
-        return r.read()
+class RateLimited(RuntimeError):
+    """The site asked us to slow down and kept asking: stop and try again later."""
+
+
+def _get(url, opener=None, sleep=None):
+    """GET url. On HTTP 429 (too many requests), wait as asked (up to a minute) and try once
+    more; if it is still 429, raise RateLimited."""
+    import time
+    import urllib.error
+    sleep = sleep or time.sleep
+    # Wikimedia asks automated clients to say who they are; SLEEPGEN_USER_AGENT can add a contact.
+    req = urllib.request.Request(url, headers={"User-Agent": os.environ.get("SLEEPGEN_USER_AGENT") or AGENT})
+    for attempt in range(2):
+        try:
+            with (opener or urllib.request.urlopen)(req, timeout=60) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if e.code != 429:
+                raise
+            if attempt:
+                raise RateLimited(f"{urllib.parse.urlparse(url).netloc} is rate limiting us") from e
+            try:
+                wait = float(e.headers.get("Retry-After", 10)) if e.headers else 10.0
+            except ValueError:
+                wait = 10.0
+            sleep(min(max(wait, 1.0), 60.0))
+    raise AssertionError("unreachable")
+
+
+def _download_all(items, out_dir, query, opener, log, pause=0.0, sleep=None):
+    """Download each item ({"id", "file", "download", and its credit fields}) into out_dir, one
+    at a time, recording it in sources.json as soon as it is saved. A file that fails is skipped
+    (nothing half-written is left); a site that keeps rate limiting stops the run politely."""
+    import time
+    sleep = sleep or time.sleep
+    os.makedirs(out_dir, exist_ok=True)
+    src_path = os.path.join(out_dir, "sources.json")
+    sources = _load_sources(src_path)
+    have = {s.get("id") for s in sources}
+    first = True
+    for r in items:
+        if r["id"] in have:
+            continue
+        if not first and pause:
+            sleep(pause)
+        first = False
+        try:
+            data = _get(r["download"], opener, sleep)
+        except RateLimited as e:
+            log(f"  stopped: {e}; what was saved is kept, run the same command again later")
+            break
+        except OSError as e:  # urllib's errors are OSErrors: skip this one, carry on
+            log(f"  skipped {r.get('name')!r}: {e}")
+            continue
+        if len(data) < 1024:
+            log(f"  skipped {r.get('name')!r}: the download was empty")
+            continue
+        with open(os.path.join(out_dir, r["file"]), "wb") as fh:
+            fh.write(data)
+        entry = {k: v for k, v in r.items() if k != "download"}
+        sources.append(dict(entry, query=query))
+        have.add(r["id"])
+        _save_sources(src_path, sources)
+        log(f"  {r['file']}: {r.get('name')!r} by {r.get('author')} ({r.get('license')})")
+    _save_sources(src_path, sources)
+    return sources
 
 
 def search(query, key, n=10, min_s=0.3, max_s=30.0, opener=None):
@@ -116,7 +178,7 @@ def search_commons(query, n=10, opener=None):
     return out
 
 
-def fetch(query, out_dir, n=10, key=None, opener=None, log=print, source="auto"):
+def fetch(query, out_dir, n=10, key=None, opener=None, log=print, source="auto", sleep=None):
     """Download up to n CC0 recordings for `query` into out_dir. Returns the sources list."""
     if source not in ("auto", "freesound", "commons"):
         raise ValueError("source must be auto, freesound or commons")
@@ -127,23 +189,12 @@ def fetch(query, out_dir, n=10, key=None, opener=None, log=print, source="auto")
     if source == "commons" or not key:
         if source == "auto":
             log("(no Freesound API key, so searching Wikimedia Commons instead)")
-        return _fetch_commons(query, out_dir, n, opener, log)
-    os.makedirs(out_dir, exist_ok=True)
-    src_path = os.path.join(out_dir, "sources.json")
-    sources = _load_sources(src_path)
-    have = {s.get("id") for s in sources}
-    for r in search(query, key, n, opener=opener):
-        if r["id"] in have:
-            continue
-        fn = f"freesound_{r['id']}.mp3"
-        with open(os.path.join(out_dir, fn), "wb") as fh:
-            fh.write(_get(r["previews"]["preview-hq-mp3"], opener))
-        sources.append({"file": fn, "id": r["id"], "name": r.get("name"), "author": r.get("username"),
-                        "url": r.get("url"), "license": r.get("license"), "duration": r.get("duration"),
-                        "source": "freesound", "query": query})
-        log(f"  {fn}: {r.get('name')!r} by {r.get('username')} ({r.get('duration', 0):.1f} s, CC0)")
-    _save_sources(src_path, sources)
-    return sources
+        return _fetch_commons(query, out_dir, n, opener, log, sleep)
+    items = [{"file": f"freesound_{r['id']}.mp3", "id": r["id"], "name": r.get("name"), "author": r.get("username"),
+              "url": r.get("url"), "license": r.get("license"), "duration": r.get("duration"),
+              "source": "freesound", "download": r["previews"]["preview-hq-mp3"]}
+             for r in search(query, key, n, opener=opener)]
+    return _download_all(items, out_dir, query, opener, log, pause=0.5)
 
 
 def _load_sources(path):
@@ -158,26 +209,22 @@ def _save_sources(path, sources):
         json.dump(sources, fh, indent=1)
 
 
-def _fetch_commons(query, out_dir, n, opener, log):
-    os.makedirs(out_dir, exist_ok=True)
-    src_path = os.path.join(out_dir, "sources.json")
-    sources = _load_sources(src_path)
-    have = {s.get("id") for s in sources}
-    for r in search_commons(query, n, opener):
-        if r["id"] in have:
-            continue
+def _fetch_commons(query, out_dir, n, opener, log, sleep=None):
+    try:
+        found = search_commons(query, n, opener)
+    except RateLimited as e:
+        log(f"  stopped: {e}; run the same command again later")
+        return _load_sources(os.path.join(out_dir, "sources.json"))
+    items = []
+    for r in found:
         ext = os.path.splitext(urllib.parse.urlparse(r["download"]).path)[1].lower()
         if ext not in (".ogg", ".oga", ".opus", ".wav", ".flac", ".mp3", ".webm"):
             continue
-        fn = f"commons_{r['id'].split(':')[1]}{ext}"
-        with open(os.path.join(out_dir, fn), "wb") as fh:
-            fh.write(_get(r["download"], opener))
-        sources.append({"file": fn, "id": r["id"], "name": r["name"], "author": r["username"], "url": r["url"],
-                        "license": r["license"], "duration": None, "source": "commons", "query": query})
-        have.add(r["id"])
-        log(f"  {fn}: {r['name']!r} by {r['username']} ({r['license']})")
-    _save_sources(src_path, sources)
-    return sources
+        items.append({"file": f"commons_{r['id'].split(':')[1]}{ext}", "id": r["id"], "name": r["name"],
+                      "author": r["username"], "url": r["url"], "license": r["license"], "duration": None,
+                      "source": "commons", "download": r["download"]})
+    # Wikimedia's file servers throttle quick bursts: one file every few seconds.
+    return _download_all(items, out_dir, query, opener, log, pause=3.0, sleep=sleep)
 
 
 def check(folder, write_cuts=True, log=print):

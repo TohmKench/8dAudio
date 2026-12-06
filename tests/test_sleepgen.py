@@ -759,11 +759,11 @@ def test_reference_fetch_keeps_only_cc0_and_records_who_made_it(tmp_path):
 
     def opener(req, timeout=60):
         asked.append(req.full_url)
-        body = json.dumps(results).encode() if "apiv2" in req.full_url else b"MP3DATA"
+        body = json.dumps(results).encode() if "apiv2" in req.full_url else b"MP3DATA" * 200
         return io.BytesIO(body)
     got = refs.fetch("page turn", str(tmp_path), n=5, key="SECRETKEY", opener=opener, log=lambda *_: None)
     assert [s["id"] for s in got] == [1] and got[0]["author"] == "alice"
-    assert (tmp_path / "freesound_1.mp3").read_bytes() == b"MP3DATA" and not (tmp_path / "freesound_2.mp3").exists()
+    assert (tmp_path / "freesound_1.mp3").read_bytes() == b"MP3DATA" * 200 and not (tmp_path / "freesound_2.mp3").exists()
     assert "SECRETKEY" not in (tmp_path / "sources.json").read_text()
     assert 'Creative+Commons+0' in asked[0] or "Creative%20Commons%200" in asked[0]
 
@@ -811,9 +811,65 @@ def test_commons_fetch_needs_no_key_and_keeps_only_public_domain(tmp_path, monke
     ]}}
 
     def opener(req, timeout=60):
-        return io.BytesIO(json.dumps(pages).encode() if "api.php" in req.full_url else b"OGGDATA")
-    got = refs.fetch("page turn", str(tmp_path), n=5, opener=opener, log=lambda *_: None)
+        return io.BytesIO(json.dumps(pages).encode() if "api.php" in req.full_url else b"OGGDATA" * 200)
+    got = refs.fetch("page turn", str(tmp_path), n=5, opener=opener, log=lambda *_: None, sleep=lambda s: None)
     assert [(s["id"], s["author"], s["source"]) for s in got] == [("commons:11", "Ann", "commons")]
-    assert (tmp_path / "commons_11.ogg").read_bytes() == b"OGGDATA"
-    again = refs.fetch("page turn", str(tmp_path), n=5, opener=opener, log=lambda *_: None)
+    assert (tmp_path / "commons_11.ogg").read_bytes() == b"OGGDATA" * 200
+    again = refs.fetch("page turn", str(tmp_path), n=5, opener=opener, log=lambda *_: None, sleep=lambda s: None)
     assert len(again) == 1  # already have it: not fetched twice
+
+
+def test_downloads_survive_rate_limits_and_failures(tmp_path):
+    """Wikimedia answered 429 part way through on Thomas's PC: what was saved keeps its credit,
+    a failed file leaves nothing behind, and a site that keeps saying 429 stops the run."""
+    import io
+    import urllib.error
+    from sleepgen import refs
+    waits = []
+
+    def item(i):
+        return {"id": f"x:{i}", "file": f"f{i}.ogg", "name": f"n{i}", "author": "a", "url": "u", "license": "CC0",
+                "download": f"https://files/{i}"}
+
+    def opener(req, timeout=60):
+        i = int(req.full_url.rsplit("/", 1)[1])
+        if i == 2:
+            raise urllib.error.HTTPError(req.full_url, 404, "gone", {}, None)
+        if i >= 4:
+            raise urllib.error.HTTPError(req.full_url, 429, "slow down", {"Retry-After": "5"}, None)
+        return io.BytesIO(b"x" * 2000)
+    got = refs._download_all([item(i) for i in range(1, 7)], str(tmp_path), "q", opener, lambda *_: None,
+                             pause=3.0, sleep=waits.append)
+    assert [s["id"] for s in got] == ["x:1", "x:3"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["f1.ogg", "f3.ogg", "sources.json"]
+    assert json.loads((tmp_path / "sources.json").read_text())[1]["query"] == "q"
+    assert 5.0 in waits and 3.0 in waits  # waited as asked, and paused between files
+
+
+def test_measures_cope_with_a_click_of_a_few_milliseconds():
+    """A reference event whose loud part is shorter than 31 ms crashed `features` (Dec 6)."""
+    import warnings
+    from sleepgen import eventmatch as em
+    rng = np.random.default_rng(0)
+    for n in (48, 480, 1400):
+        x = np.zeros(int(0.12 * SR))
+        x[3000:3000 + n] = rng.standard_normal(n) * np.hanning(n)
+        x += 1e-5 * rng.standard_normal(len(x))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert np.isfinite(em._vector(em.features(x))[0]).all()
+
+
+def test_one_long_recording_does_not_stand_for_all_the_references(tmp_path):
+    from sleepgen import eventmatch as em
+    rng = np.random.default_rng(4)
+    for name, count in (("long", 20), ("short", 2)):
+        parts = []
+        for _ in range(count):
+            parts += [np.zeros(int(1.0 * SR)), 0.1 * _burst(rng, 0.3)]
+        x = np.concatenate(parts + [np.zeros(SR)])
+        x += 1e-4 * rng.standard_normal(len(x))
+        em.write_wav(str(tmp_path / f"{name}.wav"), x)
+    ref = em.Reference.from_folder(str(tmp_path), per_file=8)
+    files = [n.split("#")[0] for n in ref.names]
+    assert files.count("long.wav") == 8 and files.count("short.wav") == 2

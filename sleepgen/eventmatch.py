@@ -48,6 +48,7 @@ GROUPS = ("tone", "shape", "texture", "ring", "bang", "colour")
 BANDS = [100, 125, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3150,
          4000, 5000, 6300, 8000, 10000, 12500]
 ENV_POINTS = 12
+MIN_SPAN = int(0.064 * SR)  # the shortest stretch the spectral measures look at
 
 # The smallest spread a measure is given, so a handful of references can't make it razor sharp
 # (in the measure's own units: dB, log seconds, octaves ...).
@@ -164,7 +165,14 @@ def features(ev) -> dict:
     env -= env.max()
     sounding = np.flatnonzero(env > -20)
     first, last = int(sounding[0]), int(sounding[-1])
-    span = x[first * hop:(last + 1) * hop]
+    # The spectral and texture measures look at least MIN_SPAN around the sounding part (a
+    # click-like event can sound for only a few milliseconds), zero-padded if the clip is shorter.
+    lo, hi = first * hop, (last + 1) * hop
+    grow = max(0, MIN_SPAN - (hi - lo))
+    lo, hi = max(0, lo - grow // 2), min(len(x), hi + grow - grow // 2)
+    span = x[lo:hi]
+    if len(span) < MIN_SPAN:
+        span = np.pad(span, (0, MIN_SPAN - len(span)))
     span = span / (np.sqrt(np.mean(span ** 2)) + 1e-20)
     f = {}
 
@@ -194,7 +202,7 @@ def features(ev) -> dict:
     k = np.mean(hp ** 4) / (np.mean(hp ** 2) ** 2 + 1e-30)
     f["kurtosis"] = math.log(max(k, 1e-3))
     a = np.sqrt(10 ** (_frames_db(span, SR // 1000) / 10))  # 1 kHz envelope
-    slow = np.convolve(a, np.ones(31) / 31, mode="same") + 1e-12
+    slow = (np.convolve(a, np.ones(31) / 31, mode="same") if len(a) >= 31 else np.full_like(a, a.mean())) + 1e-12
     flick = a / slow - 1
     if len(flick) >= 64:
         mf, mp = signal.welch(flick, 1000, nperseg=min(256, len(flick)))
@@ -272,8 +280,9 @@ class Reference:
         self.listener_good = None  # set by the listener: how much it hears the target in real ones
 
     @classmethod
-    def from_folder(cls, folder, max_events=40, seed=0):
-        """Every event in every recording in `folder` (not its subfolders)."""
+    def from_folder(cls, folder, max_events=40, per_file=8, seed=0):
+        """The events in every recording in `folder` (not its subfolders): at most `per_file`
+        from any one recording, so one long recording can't stand for all of them."""
         from .layers import decode_audio
         events, names, clips, rooms, snrs = [], [], [], [], []
         exts = (".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aiff", ".aif", ".opus")
@@ -283,7 +292,10 @@ class Reference:
             x = signal.sosfiltfilt(_HP80, _mono(decode_audio(os.path.join(folder, fn), max_seconds=600)))
             room = room_noise(x)
             noise = np.sqrt(np.mean(room ** 2)) if len(room) else 0.0
-            for i, (a, b) in enumerate(segment(x, bounds=True)):
+            cuts = segment(x, bounds=True)
+            if len(cuts) > per_file:  # spread over the whole recording
+                cuts = [cuts[int(j)] for j in np.linspace(0, len(cuts) - 1, per_file).round()]
+            for i, (a, b) in enumerate(cuts):
                 ev = x[max(0, a - int(0.04 * SR)):b + int(0.04 * SR)]
                 events.append(ev)
                 clips.append(x[max(0, a - int(0.3 * SR)):b + int(0.3 * SR)])
