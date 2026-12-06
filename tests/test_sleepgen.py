@@ -791,3 +791,29 @@ def test_the_automatic_listener_can_veto_a_candidate(tmp_path):
     s = top[0][1]
     assert s["total"] == pytest.approx(s["distance"] + 2.4) and s["listener"]["heard"] == {"fabric ripping": 4}
     assert json.loads((tmp_path / "best.json").read_text())["top"][0]["score"]["listener"]["fails"] == 1.0
+
+
+def test_commons_fetch_needs_no_key_and_keeps_only_public_domain(tmp_path, monkeypatch):
+    import io
+    from sleepgen import refs
+    monkeypatch.delenv("FREESOUND_API_KEY", raising=False)
+    monkeypatch.setattr(refs, "api_key", lambda explicit=None, env_file=".env": None)
+    pages = {"query": {"pages": [
+        {"pageid": 11, "index": 2, "title": "File:Page turn.ogg", "imageinfo": [{
+            "url": "https://upload.wikimedia.org/a/Page_turn.ogg", "descriptionurl": "https://commons.wikimedia.org/wiki/File:Page_turn.ogg",
+            "mime": "application/ogg", "size": 40000,
+            "extmetadata": {"License": {"value": "cc0"}, "LicenseShortName": {"value": "CC0"},
+                            "Artist": {"value": '<a href="//commons.wikimedia.org/wiki/User:Ann">Ann</a>'}}}]},
+        {"pageid": 12, "index": 1, "title": "File:Book.ogg", "imageinfo": [{
+            "url": "https://upload.wikimedia.org/b/Book.ogg", "descriptionurl": "https://commons.wikimedia.org/wiki/File:Book.ogg",
+            "mime": "application/ogg", "size": 40000,
+            "extmetadata": {"License": {"value": "cc-by-sa-4.0"}, "LicenseShortName": {"value": "CC BY-SA 4.0"}}}]},
+    ]}}
+
+    def opener(req, timeout=60):
+        return io.BytesIO(json.dumps(pages).encode() if "api.php" in req.full_url else b"OGGDATA")
+    got = refs.fetch("page turn", str(tmp_path), n=5, opener=opener, log=lambda *_: None)
+    assert [(s["id"], s["author"], s["source"]) for s in got] == [("commons:11", "Ann", "commons")]
+    assert (tmp_path / "commons_11.ogg").read_bytes() == b"OGGDATA"
+    again = refs.fetch("page turn", str(tmp_path), n=5, opener=opener, log=lambda *_: None)
+    assert len(again) == 1  # already have it: not fetched twice

@@ -285,9 +285,10 @@ python -m sleepgen listen runs/page_turns                            # the A/B p
 python -m sleepgen tune page_turns references/page_turns --resume    # learn from the picks, go again
 ```
 
-1. **References.** A few real recordings, cut into single events. `refs fetch` takes CC0 recordings only
-   and keeps each one's author and link in `sources.json`; it needs a free Freesound API key in
-   `FREESOUND_API_KEY` or a `.env` file (never in git). Your own recordings work too: drop them in the
+1. **References.** A few real recordings, cut into single events. `refs fetch` takes CC0 / public-domain
+   recordings only and keeps each one's author and link in `sources.json`. With a free Freesound API key
+   in `FREESOUND_API_KEY` or a `.env` file (never in git) it searches Freesound; without one it searches
+   Wikimedia Commons (`--source` picks one). Your own recordings work too: drop them in the
    folder. They are a measuring stick only, never part of a video.
 2. **Measures** (`sleepgen/eventmatch.py`), in six groups so each failure heard so far shows in one:
    tone (third-octave balance), shape (length, attack, decay, outline: a bang starts too fast), texture

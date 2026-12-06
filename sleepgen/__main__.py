@@ -13,7 +13,7 @@
   python -m sleepgen previews --fire -d previews               (fire in every setting)
   python -m sleepgen bench                                     (GPU speed check, synthesis only)
   python -m sleepgen bench --full flac --seconds 300           (whole pipeline incl. encoding)
-  python -m sleepgen refs fetch page_turns --query "page turn"  (CC0 reference recordings, Freesound)
+  python -m sleepgen refs fetch page_turns --query "page turn"  (CC0 references: Freesound, or Commons without a key)
   python -m sleepgen tune page_turns references/page_turns     (search until it sounds like the real ones)
   python -m sleepgen listen runs/page_turns                    (A/B page: pick, never describe)
   python -m sleepgen tune page_turns references/page_turns --resume   (learn from the picks, go again)
@@ -166,6 +166,8 @@ def main(argv=None) -> int:
     rf.add_argument("-n", type=int, default=10, help="how many recordings to fetch")
     rf.add_argument("-d", "--dir", help="where to put them (default references/<target>)")
     rf.add_argument("--key", help="Freesound API key (default: FREESOUND_API_KEY or .env)")
+    rf.add_argument("--source", choices=["auto", "freesound", "commons"], default="auto",
+                    help="auto: Freesound if there is a key, else Wikimedia Commons (no key needed)")
 
     tu = sub.add_parser("tune", help="tune a generated sound until it can't be told from real recordings")
     tu.add_argument("target", choices=["page_turns"])
@@ -255,7 +257,7 @@ def main(argv=None) -> int:
             if not args.query:
                 p.error("refs fetch needs --query")
             out = args.dir or os.path.join("references", args.target)
-            got = refs.fetch(args.query, out, args.n, args.key)
+            got = refs.fetch(args.query, out, args.n, args.key, source=args.source)
             print(f"{len(got)} CC0 recordings in {out} (credits in sources.json)")
         else:
             refs.check(args.target)
